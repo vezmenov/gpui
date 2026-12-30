@@ -58,7 +58,7 @@ use crate::linux::SystemTextRenderingMode;
 use crate::linux::finger_scroll::{FingerScroll, PIXELS_PER_UNIT};
 use crate::linux::{
     ClickState, ComposeLoader, DEFAULT_CURSOR_ICON_NAME, TitlebarDoubleClick, apply_composed_text,
-    cancels_preedit, capslock_from_xkb, cursor_style_to_icon_names, keystroke_from_xkb,
+    capslock_from_xkb, cursor_style_to_icon_names, keystroke_from_xkb,
     keystroke_underlying_dead_key, log_cursor_icon_warning, modifiers_from_xkb, new_xkb_context,
     open_uri_internal, paths_from_uri_list,
     platform::{SCROLL_LINES, pinch_delta},
@@ -2546,11 +2546,12 @@ impl X11Client {
                             &mut state_mut.compose_loader,
                         )
                     {
-                        if let Some(field) = state.compose_field.take() {
+                        let mut field = ComposeField::default();
+                        if let Some(previous) = state.compose_field.take() {
                             drop(state);
-                            let continues = field.continues_in(window.compose_field());
+                            field = window.compose_field();
                             state = self.0.borrow_mut();
-                            if !continues {
+                            if !previous.continues_in(field) {
                                 compose_state.reset();
                                 state.pre_edit_text = None;
                             }
@@ -2561,6 +2562,7 @@ impl X11Client {
                             &mut state.pre_edit_text,
                             &mut keystroke,
                             keysym,
+                            field,
                         );
                         let is_waiting = compose_state.status() == xkbc::Status::Composing;
                         state.compose_state = Some(compose_state);
@@ -2572,8 +2574,7 @@ impl X11Client {
                         }
                         let cancel = !ime_inputs.is_empty()
                             && !is_waiting
-                            && cancels_preedit(keysym, keystroke.modifiers)
-                            && window.is_marked();
+                            && field.cancels_preedit(keysym, keystroke.modifiers);
                         if cancel {
                             self.0.borrow_mut().consumed_compose_keys.push(event.detail);
                         }
@@ -2618,7 +2619,9 @@ impl X11Client {
                     .position(|key| *key == event.detail)
                 {
                     state.consumed_compose_keys.swap_remove(index);
-                    return Some(());
+                    if !state.pressed_keys.contains_key(&event.detail) {
+                        return Some(());
+                    }
                 }
 
                 let modifiers = modifiers_from_state(event.state);
@@ -6003,6 +6006,7 @@ fn compose_key_press(
     pre_edit_text: &mut Option<String>,
     keystroke: &mut Keystroke,
     keysym: xkbc::Keysym,
+    field: ComposeField,
 ) -> SmallVec<[ImeInput; 2]> {
     let mut ime_inputs = SmallVec::new();
     compose_state.feed(keysym);
@@ -6020,8 +6024,9 @@ fn compose_key_press(
             ime_inputs.push(ImeInput::SetMarkedText(pre_edit, None));
         }
         xkbc::Status::Cancelled
-            if cancels_preedit(keysym, keystroke.modifiers)
-                && (pre_edit_text.is_some() || keysym == xkbc::Keysym::Escape) =>
+            if keysym == xkbc::Keysym::Escape
+                || (pre_edit_text.is_some()
+                    && field.cancels_preedit(keysym, keystroke.modifiers)) =>
         {
             compose_state.reset();
             if pre_edit_text.take().is_some() {
@@ -6555,8 +6560,11 @@ mod tests {
         .expect("test compose table should compile");
         let mut state = xkbc::compose::State::new(&table, xkbc::compose::STATE_NO_FLAGS);
         let mut pending = None;
-        let mut press =
-            |key| compose_key_press(&mut state, &mut pending, &mut Keystroke::default(), key);
+        let field = ComposeField::default();
+        let mut press = |key| {
+            let mut stroke = Keystroke::default();
+            compose_key_press(&mut state, &mut pending, &mut stroke, key, field)
+        };
         assert!(matches!(
             press(xkbc::Keysym::dead_acute).as_slice(),
             [ImeInput::SetMarkedText(text, None)] if text == "´"
@@ -6571,10 +6579,13 @@ mod tests {
 
     #[test]
     fn backspace_can_start_a_new_sequence_after_an_invisible_compose_prefix() {
+        use xkbc::Keysym;
+
         let context = xkbc::Context::new(xkbc::CONTEXT_NO_FLAGS);
         let table = xkbc::compose::Table::new_from_buffer(
             &context,
             "<Multi_key> <a> : \"A\" A\n\
+             <dead_acute> <e> : \"é\" eacute\n\
              <BackSpace> <e> : \"Z\" Z\n\
              <Escape> <e> : \"Y\" Y\n",
             "C",
@@ -6582,18 +6593,25 @@ mod tests {
             xkbc::compose::COMPILE_NO_FLAGS,
         )
         .expect("test compose table should compile");
-        for (key, expected) in [(xkbc::Keysym::BackSpace, "Z"), (xkbc::Keysym::Escape, "e")] {
+        let field = ComposeField::default();
+        for (prefix, key, expected) in [
+            (Keysym::Multi_key, Keysym::BackSpace, "Z"),
+            (Keysym::Multi_key, Keysym::Escape, "e"),
+            (Keysym::dead_acute, Keysym::BackSpace, "Z"),
+            (Keysym::dead_acute, Keysym::Escape, "e"),
+        ] {
             let mut state = xkbc::compose::State::new(&table, xkbc::compose::STATE_NO_FLAGS);
             let mut pending = None;
-            for keysym in [xkbc::Keysym::Multi_key, key] {
-                compose_key_press(&mut state, &mut pending, &mut Keystroke::default(), keysym);
+            for keysym in [prefix, key] {
+                let mut stroke = Keystroke::default();
+                compose_key_press(&mut state, &mut pending, &mut stroke, keysym, field);
             }
             let mut e = Keystroke {
                 key: "e".into(),
                 key_char: Some("e".into()),
                 ..Default::default()
             };
-            compose_key_press(&mut state, &mut pending, &mut e, xkbc::Keysym::e);
+            compose_key_press(&mut state, &mut pending, &mut e, Keysym::e, field);
             assert_eq!(e.key_char.as_deref(), Some(expected));
         }
     }
@@ -6624,6 +6642,7 @@ mod tests {
                 &mut pre_edit_text,
                 &mut keystroke,
                 keysym,
+                ComposeField::default(),
             ) {
                 if let ImeInput::InsertText(text) = input {
                     inserted.push(text);
@@ -6700,6 +6719,7 @@ mod tests {
                 &mut None,
                 &mut keystroke,
                 key_event_state.key_get_one_sym(keycode),
+                ComposeField::default(),
             );
 
             assert_eq!(

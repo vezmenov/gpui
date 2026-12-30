@@ -38,6 +38,7 @@ struct Client {
     edits: mpsc::UnboundedSender<Edit>,
     marked: Rc<RefCell<Option<Range<usize>>>>,
     commits: Rc<Cell<usize>>,
+    ignore_preedit: Rc<Cell<bool>>,
 }
 
 impl InputHandler for Client {
@@ -65,6 +66,9 @@ impl InputHandler for Client {
         _: &mut Window,
         _: &mut App,
     ) {
+        if self.ignore_preedit.get() {
+            return;
+        }
         let start = replacement.as_ref().map_or(0, |range| range.start);
         self.marked
             .replace(Some(start..start + text.encode_utf16().count()));
@@ -176,6 +180,7 @@ pub(super) async fn field(
             edits,
             marked: Rc::default(),
             commits: Rc::default(),
+            ignore_preedit: Rc::default(),
         },
     })
     .await;
@@ -324,6 +329,24 @@ pub(super) async fn check(cx: &mut AsyncApp) {
         text: text.into(),
         selection: None,
     };
+    let ignore_preedit = handle
+        .update(cx, |field, _, _| field.client.ignore_preedit.clone())
+        .unwrap();
+    ignore_preedit.set(true);
+    press_keys(handle, &["a", "b", "c", "dead_acute", "BackSpace", "e"], cx).await;
+    for edit in [
+        Edit::Commit(None, "a".into()),
+        Edit::Commit(None, "b".into()),
+        Edit::Commit(None, "c".into()),
+        Edit::Commit(None, "´".into()),
+        Edit::Backspace(Modifiers::none()),
+        Edit::BackspaceReleased,
+        Edit::Commit(None, "e".into()),
+    ] {
+        assert_eq!(edits.next().await, Some(edit));
+    }
+    ignore_preedit.set(false);
+
     let keys = ["a", "b", "c", "dead_belowdot", "BackSpace", "x"];
     press_keys(handle, &keys, cx).await;
     press_keys(handle, &["BackSpace", "e"], cx).await;

@@ -117,6 +117,12 @@ impl ComposeField {
     pub(crate) fn continues_in(self, now: Self) -> bool {
         self.focus == now.focus && (now.is_marked || !self.is_marked)
     }
+
+    pub(crate) fn cancels_preedit(self, keysym: xkb::Keysym, modifiers: gpui::Modifiers) -> bool {
+        self.is_marked
+            && (keysym == xkb::Keysym::Escape
+                || (keysym == xkb::Keysym::BackSpace && !modifiers.modified()))
+    }
 }
 
 #[derive(Clone, PartialEq)]

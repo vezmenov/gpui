@@ -100,7 +100,7 @@ use crate::linux::finger_scroll::{FingerScroll, PIXELS_PER_UNIT};
 use crate::linux::{
     ClickState, ComposeField, ComposeLoader, DragOffer, ImeInput, LinuxCommon, LinuxKeyboardLayout,
     PIPE_READ_TIMEOUT, SCROLL_LINES, TRANSFER_TIME, TitlebarDoubleClick, apply_composed_text,
-    cancels_preedit, capslock_from_xkb, copy_fd, cursor_style_to_icon_names, external_drag_offer,
+    capslock_from_xkb, copy_fd, cursor_style_to_icon_names, external_drag_offer,
     keystroke_from_xkb, keystroke_underlying_dead_key, modifiers_from_xkb, new_xkb_context,
     open_uri_internal, paths_from_uri_list, pinch_delta, read_fd_with_limit, reveal_path_internal,
     take_compose_state, usable_extent, usable_whole_scale,
@@ -3479,11 +3479,12 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                                 &mut state_mut.compose_loader,
                             )
                         {
-                            if let Some(field) = state.compose_field.take() {
+                            let mut field = ComposeField::default();
+                            if let Some(previous) = state.compose_field.take() {
                                 drop(state);
-                                let continues = field.continues_in(focused_window.compose_field());
+                                field = focused_window.compose_field();
                                 state = client.borrow_mut();
-                                if !continues {
+                                if !previous.continues_in(field) {
                                     compose.reset();
                                     state.pre_edit_text = None;
                                 }
@@ -3508,8 +3509,10 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                                     apply_composed_text(&mut keystroke, &compose);
                                 }
                                 xkb::Status::Cancelled
-                                    if cancels_preedit(keysym, keystroke.modifiers)
-                                        && state.pre_edit_text.is_some() =>
+                                    if state.pre_edit_text.is_some()
+                                        && (keysym == xkb::Keysym::Escape
+                                            || field
+                                                .cancels_preedit(keysym, keystroke.modifiers)) =>
                                 {
                                     compose.reset();
                                     state.pre_edit_text = None;
@@ -8037,7 +8040,10 @@ mod tests {
         enter(&[]);
         let table = xkb::compose::Table::new_from_buffer(
             &context,
-            "<Multi_key> <apostrophe> <e> : \"é\" eacute\n<dead_acute> <e> : \"é\" eacute\n",
+            "<Multi_key> <apostrophe> <e> : \"é\" eacute\n\
+             <dead_acute> <e> : \"é\" eacute\n\
+             <BackSpace> <e> : \"Z\" Z\n\
+             <Escape> <e> : \"Y\" Y\n",
             "C",
             xkb::compose::FORMAT_TEXT_V1,
             xkb::compose::COMPILE_NO_FLAGS,
@@ -8141,15 +8147,34 @@ mod tests {
         assert_eq!(send_key(e, Repeated), composed_repeat);
         send_key(e, Released);
 
-        let field = TextField::default();
-        window.set_input_handler(input_handler(&field, cx));
         let backspace = keycode("BKSP");
         let escape = keycode("ESC");
-        let mut cancel_accent = |key| {
+        let mut dead_acute = || {
             update_modifier(altgr, Pressed, Down);
             send_key(apostrophe, Pressed);
             send_key(apostrophe, Released);
             update_modifier(altgr, Released, Up);
+        };
+        for (key, name, accent, next) in [
+            (escape, "escape", "", "e"),
+            (backspace, "backspace", "´", "Z"),
+        ] {
+            dead_acute();
+            let (press, text) = send_key(key, Pressed);
+            assert_eq!(press, stroke(name, None, unmodified, false).0);
+            assert_eq!(text, accent);
+            send_key(key, Released);
+            assert_eq!(
+                send_key(e, Pressed),
+                stroke(&next.to_lowercase(), Some(next), unmodified, false)
+            );
+            send_key(e, Released);
+        }
+
+        let field = TextField::default();
+        window.set_input_handler(input_handler(&field, cx));
+        let mut cancel_accent = |key| {
+            dead_acute();
             assert_eq!(field.0.borrow().text, "´");
             assert!(send_key(key, Pressed).0.is_empty());
             assert_eq!(field.0.borrow().text, "");

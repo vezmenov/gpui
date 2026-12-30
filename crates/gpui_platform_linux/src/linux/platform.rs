@@ -2443,11 +2443,6 @@ fn is_digit_without_shifted_character(state: &State, keycode: Keycode) -> bool {
         && !state.mod_index_is_consumed(keycode, shift)
 }
 
-#[cfg(any(feature = "wayland", feature = "x11"))]
-pub(super) fn cancels_preedit(keysym: Keysym, modifiers: Modifiers) -> bool {
-    keysym == Keysym::Escape || (keysym == Keysym::BackSpace && !modifiers.modified())
-}
-
 /// Updates the keystroke of the key press that finished a compose sequence.
 #[cfg(any(feature = "wayland", feature = "x11"))]
 pub(super) fn apply_composed_text(

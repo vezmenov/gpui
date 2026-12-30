@@ -274,6 +274,44 @@ fn isolated_display_a_consumed_dead_key_does_not_accent_the_next_letter() {
     assert_eq!(*presses.borrow(), [None, Some("e".into())]);
 }
 
+#[gpui::test]
+#[ignore = "requires a private display and input devices"]
+fn isolated_display_releases_a_shortcut_when_its_repeat_cancels_an_accent(
+    cx: &mut gpui::TestAppContext,
+) {
+    let mut display = Display::connect();
+    let mut window = display.open_window(1);
+    let field = crate::linux::keyboard::tests::TextField::default();
+    let handler = cx
+        .add_window(|_, _| Empty)
+        .update(cx, |_, window, cx| {
+            gpui::PlatformInputHandler::new(window.to_async(cx), Box::new(field.clone()))
+        })
+        .unwrap();
+    window.window.set_input_handler(handler);
+    xdotool(&["windowfocus", &window.id.to_string(), "key", "dead_acute"]);
+    display.wait_until("the accent is marked", || field.0.borrow().marked.is_some());
+    window.input.take();
+
+    xdotool(&["keydown", "ctrl", "keydown", "BackSpace", "keyup", "ctrl"]);
+    display.wait_until("the repeat cancels the accent", || {
+        field.0.borrow().marked.is_none()
+    });
+    xdotool(&["keyup", "BackSpace", "keydown", "Shift_L"]);
+    display.wait_until("Shift follows the release", || {
+        window.window.modifiers().shift
+    });
+    xdotool(&["keyup", "Shift_L"]);
+
+    assert_eq!(
+        window.keys(),
+        [("down", "backspace".into()), ("up", "backspace".into())]
+    );
+    let state = display.client.0.0.borrow();
+    assert!(state.pressed_keys.is_empty());
+    assert_eq!(state.held_key, None);
+}
+
 // An app that keeps the keys that are down matches the release to the press by the name.
 #[test]
 #[ignore = "requires a private display and input devices"]
