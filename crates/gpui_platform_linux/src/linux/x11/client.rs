@@ -58,7 +58,7 @@ use crate::linux::SystemTextRenderingMode;
 use crate::linux::finger_scroll::{FingerScroll, PIXELS_PER_UNIT};
 use crate::linux::{
     ClickState, ComposeLoader, DEFAULT_CURSOR_ICON_NAME, TitlebarDoubleClick, apply_composed_text,
-    capslock_from_xkb, cursor_style_to_icon_names, keystroke_from_xkb,
+    cancels_preedit, capslock_from_xkb, cursor_style_to_icon_names, keystroke_from_xkb,
     keystroke_underlying_dead_key, log_cursor_icon_warning, modifiers_from_xkb, new_xkb_context,
     open_uri_internal, paths_from_uri_list,
     platform::{SCROLL_LINES, pinch_delta},
@@ -407,7 +407,7 @@ pub(crate) struct X11ClientState {
     /// The last pressed key, until its release. Another press of it is an auto-repeat.
     held_key: Option<xproto::Keycode>,
     /// A press used to cancel preedit. Its repeats and release also belong to Compose.
-    consumed_escape: Option<xproto::Keycode>,
+    consumed_compose_keys: SmallVec<[xproto::Keycode; 2]>,
     /// What the held key typed if it is part of a Compose sequence. It types that again when it
     /// repeats, because Compose would take every repeat for the next key of the sequence.
     composed_repeat: Option<Keystroke>,
@@ -926,7 +926,7 @@ impl X11Connection {
                 pre_key_char_down: None,
                 monitor_refresh_rates: Vec::new(),
                 held_key: None,
-                consumed_escape: None,
+                consumed_compose_keys: SmallVec::new(),
                 composed_repeat: None,
                 pressed_keys: Default::default(),
                 composing: false,
@@ -2383,8 +2383,8 @@ impl X11Client {
                 let mut state = self.0.borrow_mut();
                 state.held_key.take_if(|key| !is_key_down(&event, *key));
                 state
-                    .consumed_escape
-                    .take_if(|key| !is_key_down(&event, *key));
+                    .consumed_compose_keys
+                    .retain(|key| is_key_down(&event, *key));
                 let released = state
                     .pressed_keys
                     .extract_if(|key, _| !is_key_down(&event, *key))
@@ -2503,7 +2503,7 @@ impl X11Client {
                 let modifiers = modifiers_from_state(event.state);
                 state.modifiers = modifiers;
                 state.pre_key_char_down.take();
-                if state.consumed_escape == Some(event.detail) {
+                if state.consumed_compose_keys.contains(&event.detail) {
                     return Some(());
                 }
                 let key_event_state = xkb_state_for_key_event(&state.xkb, event.state);
@@ -2570,12 +2570,12 @@ impl X11Client {
                         if is_waiting && !was_waiting && !window.callbacks.input_handler.is_some() {
                             first_preedit = ime_inputs.pop();
                         }
-                        let cancel = keysym == xkbc::Keysym::Escape
+                        let cancel = !ime_inputs.is_empty()
                             && !is_waiting
-                            && !ime_inputs.is_empty()
+                            && cancels_preedit(keysym, keystroke.modifiers)
                             && window.is_marked();
                         if cancel {
-                            self.0.borrow_mut().consumed_escape = Some(event.detail);
+                            self.0.borrow_mut().consumed_compose_keys.push(event.detail);
                         }
                         for input in ime_inputs {
                             window.handle_ime(input);
@@ -2612,8 +2612,12 @@ impl X11Client {
             Event::KeyRelease(event) => {
                 let window = self.get_window(event.event)?;
                 let mut state = self.0.borrow_mut();
-                if state.consumed_escape == Some(event.detail) {
-                    state.consumed_escape = None;
+                if let Some(index) = state
+                    .consumed_compose_keys
+                    .iter()
+                    .position(|key| *key == event.detail)
+                {
+                    state.consumed_compose_keys.swap_remove(index);
                     return Some(());
                 }
 
@@ -6015,7 +6019,7 @@ fn compose_key_press(
             let pre_edit = pre_edit_text.clone().unwrap_or_default();
             ime_inputs.push(ImeInput::SetMarkedText(pre_edit, None));
         }
-        xkbc::Status::Cancelled if keysym == xkbc::Keysym::Escape => {
+        xkbc::Status::Cancelled if cancels_preedit(keysym, keystroke.modifiers) => {
             compose_state.reset();
             if pre_edit_text.take().is_some() {
                 ime_inputs.push(ImeInput::SetMarkedText(String::new(), None));

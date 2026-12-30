@@ -24,6 +24,7 @@ use calloop_wayland_source::WaylandSource;
 use filedescriptor::{FileDescriptor, Pipe};
 use futures::{FutureExt as _, channel::oneshot, future::Shared};
 use gpui_util::{ResultExt as _, collections::FxHashMap};
+use smallvec::SmallVec;
 use wayland_backend::client::ObjectId;
 use wayland_backend::protocol::WEnum;
 use wayland_client::event_created_child;
@@ -99,7 +100,7 @@ use crate::linux::finger_scroll::{FingerScroll, PIXELS_PER_UNIT};
 use crate::linux::{
     ClickState, ComposeField, ComposeLoader, DragOffer, ImeInput, LinuxCommon, LinuxKeyboardLayout,
     PIPE_READ_TIMEOUT, SCROLL_LINES, TRANSFER_TIME, TitlebarDoubleClick, apply_composed_text,
-    capslock_from_xkb, copy_fd, cursor_style_to_icon_names, external_drag_offer,
+    cancels_preedit, capslock_from_xkb, copy_fd, cursor_style_to_icon_names, external_drag_offer,
     keystroke_from_xkb, keystroke_underlying_dead_key, modifiers_from_xkb, new_xkb_context,
     open_uri_internal, paths_from_uri_list, pinch_delta, read_fd_with_limit, reveal_path_internal,
     take_compose_state, usable_extent, usable_whole_scale,
@@ -526,7 +527,7 @@ pub(crate) struct WaylandClientState {
     text_input: Option<zwp_text_input_v3::ZwpTextInputV3>,
     /// The key whose press cancelled the composition. Its repeats and its release are not for the
     /// application either.
-    consumed_escape: Option<u32>,
+    consumed_compose_keys: SmallVec<[u32; 2]>,
     pre_edit_text: Option<String>,
     /// Where the compose sequence waits for its next key.
     compose_field: Option<ComposeField>,
@@ -1948,7 +1949,7 @@ impl WaylandConnection {
             data_device,
             primary_selection,
             text_input: None,
-            consumed_escape: None,
+            consumed_compose_keys: SmallVec::new(),
             pre_edit_text: None,
             compose_field: None,
             pressed_keys: Default::default(),
@@ -3435,9 +3436,13 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                     );
                 }
 
-                if state.consumed_escape == Some(key) {
+                if let Some(index) = state
+                    .consumed_compose_keys
+                    .iter()
+                    .position(|held| *held == key)
+                {
                     if key_state != wl_keyboard::KeyState::Repeated {
-                        state.consumed_escape = None;
+                        state.consumed_compose_keys.swap_remove(index);
                     }
                     // Another press is a new one: the release went to another window.
                     if key_state != wl_keyboard::KeyState::Pressed {
@@ -3499,7 +3504,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                                     apply_composed_text(&mut keystroke, &compose);
                                 }
                                 xkb::Status::Cancelled
-                                    if keysym == xkb::Keysym::Escape
+                                    if cancels_preedit(keysym, keystroke.modifiers)
                                         && state.pre_edit_text.is_some() =>
                                 {
                                     compose.reset();
@@ -3512,7 +3517,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                                     if cancelled.get() {
                                         state.compose_state = Some(compose);
                                         state.repeat.current_keycode = None;
-                                        state.consumed_escape = Some(key);
+                                        state.consumed_compose_keys.push(key);
                                         return;
                                     }
                                 }
@@ -8124,6 +8129,28 @@ mod tests {
         assert_eq!(send_key(e, Pressed), composed_press);
         assert_eq!(send_key(e, Repeated), composed_repeat);
         send_key(e, Released);
+
+        let field = TextField::default();
+        window.set_input_handler(input_handler(&field, cx));
+        let backspace = keycode("BKSP");
+        let escape = keycode("ESC");
+        for key in [backspace, escape] {
+            update_modifier(altgr, Pressed, Down);
+            send_key(apostrophe, Pressed);
+            send_key(apostrophe, Released);
+            update_modifier(altgr, Released, Up);
+            assert_eq!(field.0.borrow().text, "´");
+            assert!(send_key(key, Pressed).0.is_empty());
+            assert_eq!(field.0.borrow().text, "");
+        }
+        assert!(send_key(backspace, Repeated).0.is_empty());
+        send_key(escape, Released);
+        send_key(backspace, Released);
+        assert_eq!(
+            send_key(backspace, Pressed),
+            stroke("backspace", None, unmodified, false)
+        );
+        send_key(backspace, Released);
     }
 
     #[test]

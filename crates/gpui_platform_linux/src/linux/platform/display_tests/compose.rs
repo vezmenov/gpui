@@ -7,8 +7,8 @@ mod cursor_leave;
 use super::{open_window, press_keys};
 use futures::{StreamExt, channel::mpsc};
 use gpui::{
-    App, AsyncApp, Bounds, Empty, FocusHandle, InputHandler, Pixels, Point, UTF16Selection, Window,
-    WindowKind, WindowOptions, canvas, div, point, prelude::*, px,
+    App, AsyncApp, Bounds, Empty, FocusHandle, InputHandler, Modifiers, Pixels, Point,
+    UTF16Selection, Window, WindowKind, WindowOptions, canvas, div, point, prelude::*, px,
 };
 
 use std::{
@@ -29,6 +29,8 @@ pub(super) enum Edit {
     /// The application got an Escape. This is no edit, but its order among them matters.
     Escape,
     EscapeReleased,
+    Backspace(Modifiers),
+    BackspaceReleased,
 }
 
 #[derive(Clone)]
@@ -138,11 +140,20 @@ impl Render for TextField {
         let focus = self.focus.clone();
         let client = self.client.clone();
         let edits = client.edits.clone();
-        let field = div().on_key_up(move |event, _, cx| {
-            if event.keystroke.key == "escape" && cx.compositor_name() == "Wayland" {
-                let _ = edits.unbounded_send(Edit::EscapeReleased);
-            }
-        });
+        let presses = edits.clone();
+        let field = div()
+            .on_key_down(move |event, _, _| {
+                if event.keystroke.key == "backspace" {
+                    let _ = presses.unbounded_send(Edit::Backspace(event.keystroke.modifiers));
+                }
+            })
+            .on_key_up(move |event, _, cx| {
+                if event.keystroke.key == "escape" && cx.compositor_name() == "Wayland" {
+                    let _ = edits.unbounded_send(Edit::EscapeReleased);
+                } else if event.keystroke.key == "backspace" {
+                    let _ = edits.unbounded_send(Edit::BackspaceReleased);
+                }
+            });
         field.size_full().track_focus(&self.focus).child(
             canvas(
                 |_, _, _| (),
@@ -308,6 +319,49 @@ async fn check_dead_key_on_focus(
 
 pub(super) async fn check(cx: &mut AsyncApp) {
     let (handle, mut edits) = field(cx).await;
+    let mark = |text: &str| Edit::Mark {
+        replacement: None,
+        text: text.into(),
+        selection: None,
+    };
+    let keys = ["a", "b", "c", "dead_belowdot", "BackSpace", "x"];
+    press_keys(handle, &keys, cx).await;
+    press_keys(handle, &["BackSpace", "e"], cx).await;
+    for edit in [
+        Edit::Commit(None, "a".into()),
+        Edit::Commit(None, "b".into()),
+        Edit::Commit(None, "c".into()),
+        mark("\u{323}"),
+        mark(""),
+        Edit::Commit(None, "x".into()),
+        Edit::Backspace(Modifiers::none()),
+        Edit::BackspaceReleased,
+        Edit::Commit(None, "e".into()),
+    ] {
+        assert_eq!(edits.next().await, Some(edit));
+    }
+
+    press_keys(handle, &["dead_acute", "ctrl+BackSpace", "e"], cx).await;
+    for edit in [
+        mark("´"),
+        Edit::Backspace(Modifiers::control()),
+        Edit::BackspaceReleased,
+        Edit::Commit(None, "é".into()),
+    ] {
+        assert_eq!(edits.next().await, Some(edit));
+    }
+
+    press_keys(handle, &["dead_acute", "shift+BackSpace", "e"], cx).await;
+    for edit in [
+        mark("´"),
+        Edit::Commit(None, "´".into()),
+        Edit::Backspace(Modifiers::shift()),
+        Edit::BackspaceReleased,
+        Edit::Commit(None, "e".into()),
+    ] {
+        assert_eq!(edits.next().await, Some(edit));
+    }
+
     #[cfg(feature = "x11")]
     if cx.update(|cx| cx.compositor_name() == "X11") {
         check_repeat(handle, &mut edits, cx).await;
@@ -357,11 +411,6 @@ pub(super) async fn check(cx: &mut AsyncApp) {
                 }
             })
         });
-        let mark = |text: &str| Edit::Mark {
-            replacement: None,
-            text: text.into(),
-            selection: None,
-        };
         // Escape takes the accent away and goes no further. The next Escape is the application's.
         press_keys(field, &["dead_acute", "Escape", "e", "Escape", "x"], cx).await;
         assert_eq!(
@@ -523,4 +572,12 @@ async fn check_repeat(
         assert_eq!(next, Some(Edit::Commit(None, "e".into())));
         assert_eq!(edits.next().await, Some(Edit::Commit(None, "x".into())));
     }
+
+    send(&["key", "dead_acute", "keydown", "BackSpace"]).await;
+    send(&["key", "dead_acute", "Escape"]).await;
+    send(&["keyup", "BackSpace", "key", "e"]).await;
+    for accent in ["´", "", "´", ""] {
+        assert!(matches!(edits.next().await, Some(Edit::Mark { text, .. }) if text == accent));
+    }
+    assert_eq!(edits.next().await, Some(Edit::Commit(None, "e".into())));
 }
