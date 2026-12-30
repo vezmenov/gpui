@@ -6019,7 +6019,10 @@ fn compose_key_press(
             let pre_edit = pre_edit_text.clone().unwrap_or_default();
             ime_inputs.push(ImeInput::SetMarkedText(pre_edit, None));
         }
-        xkbc::Status::Cancelled if cancels_preedit(keysym, keystroke.modifiers) => {
+        xkbc::Status::Cancelled
+            if cancels_preedit(keysym, keystroke.modifiers)
+                && (pre_edit_text.is_some() || keysym == xkbc::Keysym::Escape) =>
+        {
             compose_state.reset();
             if pre_edit_text.take().is_some() {
                 ime_inputs.push(ImeInput::SetMarkedText(String::new(), None));
@@ -6564,6 +6567,35 @@ mod tests {
         ));
         assert!(pending.is_none());
         assert_eq!(state.status(), xkbc::Status::Nothing);
+    }
+
+    #[test]
+    fn backspace_can_start_a_new_sequence_after_an_invisible_compose_prefix() {
+        let context = xkbc::Context::new(xkbc::CONTEXT_NO_FLAGS);
+        let table = xkbc::compose::Table::new_from_buffer(
+            &context,
+            "<Multi_key> <a> : \"A\" A\n\
+             <BackSpace> <e> : \"Z\" Z\n\
+             <Escape> <e> : \"Y\" Y\n",
+            "C",
+            xkbc::compose::FORMAT_TEXT_V1,
+            xkbc::compose::COMPILE_NO_FLAGS,
+        )
+        .expect("test compose table should compile");
+        for (key, expected) in [(xkbc::Keysym::BackSpace, "Z"), (xkbc::Keysym::Escape, "e")] {
+            let mut state = xkbc::compose::State::new(&table, xkbc::compose::STATE_NO_FLAGS);
+            let mut pending = None;
+            for keysym in [xkbc::Keysym::Multi_key, key] {
+                compose_key_press(&mut state, &mut pending, &mut Keystroke::default(), keysym);
+            }
+            let mut e = Keystroke {
+                key: "e".into(),
+                key_char: Some("e".into()),
+                ..Default::default()
+            };
+            compose_key_press(&mut state, &mut pending, &mut e, xkbc::Keysym::e);
+            assert_eq!(e.key_char.as_deref(), Some(expected));
+        }
     }
 
     #[test]

@@ -3355,7 +3355,11 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
 
                 this.handle_keyboard_layout_change();
             }
-            wl_keyboard::Event::Enter { surface, .. } => {
+            wl_keyboard::Event::Enter { surface, keys, .. } => {
+                let (pressed, _) = keys.as_chunks::<4>();
+                state
+                    .consumed_compose_keys
+                    .retain(|key| pressed.contains(&key.to_ne_bytes()));
                 let window = get_window(&mut state, &surface.id());
                 (state.hidden_focused_window, state.keyboard_focused_window) = match window {
                     Some(window) if window.is_hidden() => (Some(window), None),
@@ -8007,17 +8011,30 @@ mod tests {
             &keyboard,
             wl_keyboard::Event::RepeatInfo { rate: 0, delay: 0 },
         );
-        let enter = || {
+        let surface = window.0.surface();
+        let enter = |pressed: &[Keycode]| {
             client.send(
                 &keyboard,
                 wl_keyboard::Event::Enter {
                     serial: 1,
-                    surface: window.0.surface(),
-                    keys: Vec::new(),
+                    surface: surface.clone(),
+                    keys: pressed
+                        .iter()
+                        .flat_map(|key| (key.raw() - MIN_KEYCODE).to_ne_bytes())
+                        .collect(),
                 },
             )
         };
-        enter();
+        let leave = || {
+            client.send(
+                &keyboard,
+                wl_keyboard::Event::Leave {
+                    serial: 3,
+                    surface: surface.clone(),
+                },
+            )
+        };
+        enter(&[]);
         let table = xkb::compose::Table::new_from_buffer(
             &context,
             "<Multi_key> <apostrophe> <e> : \"é\" eacute\n<dead_acute> <e> : \"é\" eacute\n",
@@ -8105,14 +8122,8 @@ mod tests {
             if release {
                 send_key(e, Released);
             } else {
-                client.send(
-                    &keyboard,
-                    wl_keyboard::Event::Leave {
-                        serial: 3,
-                        surface: window.0.surface(),
-                    },
-                );
-                enter();
+                leave();
+                enter(&[]);
             }
             // The next press went to an input method, which passes on only the repeats.
             assert_eq!(
@@ -8134,7 +8145,7 @@ mod tests {
         window.set_input_handler(input_handler(&field, cx));
         let backspace = keycode("BKSP");
         let escape = keycode("ESC");
-        for key in [backspace, escape] {
+        let mut cancel_accent = |key| {
             update_modifier(altgr, Pressed, Down);
             send_key(apostrophe, Pressed);
             send_key(apostrophe, Released);
@@ -8142,7 +8153,9 @@ mod tests {
             assert_eq!(field.0.borrow().text, "´");
             assert!(send_key(key, Pressed).0.is_empty());
             assert_eq!(field.0.borrow().text, "");
-        }
+        };
+        cancel_accent(backspace);
+        cancel_accent(escape);
         assert!(send_key(backspace, Repeated).0.is_empty());
         send_key(escape, Released);
         send_key(backspace, Released);
@@ -8151,6 +8164,20 @@ mod tests {
             stroke("backspace", None, unmodified, false)
         );
         send_key(backspace, Released);
+
+        for pressed in [&[][..], &[e]] {
+            cancel_accent(backspace);
+            leave();
+            enter(&[e, backspace]);
+            assert!(send_key(backspace, Repeated).0.is_empty());
+            leave();
+            enter(pressed);
+            assert_eq!(
+                send_key(backspace, Repeated),
+                stroke("backspace", None, unmodified, true)
+            );
+            send_key(backspace, Released);
+        }
     }
 
     #[test]
